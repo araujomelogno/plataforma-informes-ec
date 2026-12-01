@@ -226,7 +226,7 @@ navegador del cliente; **cualquier otro formato se ofrece para descarga**.
 |---------|-----------------|
 | PDF | Renderizado con PDF.js (páginas en canvas) |
 | Word `.docx` | Renderizado con docx-preview |
-| PowerPoint `.pptx` | Renderizado con PPTXjs (la fidelidad puede variar en diapositivas complejas) |
+| PowerPoint `.pptx` | Renderizado con PPTXjs v1.21.1, incluido en el repo (`vendor/pptxjs/`, licencia MIT en `vendor/pptxjs-LICENSE.txt`). La fidelidad puede variar en diapositivas complejas |
 | HTML | En un `<iframe>` con sandbox |
 | **Video** (`.mp4`, `.webm`, `.mov`, …) | Reproductor `<video>` nativo, inline. Aplican las protecciones (marca de agua, bloqueo de descarga/clic derecho) |
 | `.doc` / `.ppt` (formatos viejos) | No se pueden previsualizar → se ofrece descarga. Convertí a `.docx`/`.pptx` o PDF |
