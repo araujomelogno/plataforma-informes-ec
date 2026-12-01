@@ -5855,17 +5855,19 @@ const LIB = {
   pdf:        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
   pdfWorker:  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
   jszip3:     'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',       // para docx-preview
-  jszip2:     'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/jszip.min.js',     // PPTXjs usa la API de JSZip 2.x
+  // PPTXjs v1.21.1 y sus dependencias van incluidos en el repo (vendor/pptxjs/): la rama
+  // `master` del repo de PPTXjs ya no tiene js/ ni css/, así que el CDN `@master` dejó de servirlos.
+  jszip2:     '/vendor/pptxjs/jszip.min.js',          // PPTXjs usa la API de JSZip 2.x
   jsziputils: 'https://cdnjs.cloudflare.com/ajax/libs/jszip-utils/0.1.0/jszip-utils.min.js',
   docx:       'https://unpkg.com/docx-preview@0.3.2/dist/docx-preview.min.js',
   jquery:     'https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js',
-  filereader: 'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/filereader.js',
-  d3:         'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/d3.min.js',
-  nvd3:       'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/nv.d3.min.js',
-  nvd3Css:    'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/css/nv.d3.min.css',
-  pptxjs:     'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/pptxjs.min.js',
-  divs2slides:'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/js/divs2slides.min.js',
-  pptxCss:    'https://cdn.jsdelivr.net/gh/meshesha/PPTXjs@master/css/pptxjs.min.css',
+  filereader: '/vendor/pptxjs/filereader.js',
+  d3:         '/vendor/pptxjs/d3.min.js',
+  nvd3:       '/vendor/pptxjs/nv.d3.min.js',
+  nvd3Css:    '/vendor/pptxjs/nv.d3.min.css',
+  pptxjs:     '/vendor/pptxjs/pptxjs.min.js',
+  divs2slides:'/vendor/pptxjs/divs2slides.min.js',
+  pptxCss:    '/vendor/pptxjs/pptxjs.css',
 };
 const _loadedLibs = {};
 function loadScript(src) {
