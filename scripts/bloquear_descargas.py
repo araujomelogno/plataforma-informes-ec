@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Deja con la descarga bloqueada todas las asignaciones existentes.
 
-Desde ahora cada asignación nueva arranca con «Bloquear descarga» activado
-(`DEFAULT_OPTS` en index.html). Este script pone `noDownload: true` en las que
-ya existían, en cada `userAccess/{uid}`:
+OJO: desde «Enlaces de descarga sin token» cada asignación nueva arranca con la
+descarga HABILITADA (`DEFAULT_OPTS` en index.html). Este script bloquea TODAS
+las asignaciones existentes, también las que el admin habilitó a mano. Para
+solo conservar el comportamiento de las que no tienen la clave, usá
+scripts/fijar_opciones_descarga.py. Este script pone `noDownload: true` en
+cada `userAccess/{uid}`:
 
   · `options[reportId]` de cada informe asignado (y de los que tienen opciones
     guardadas aunque hoy no estén asignados: si se vuelven a asignar, conservan

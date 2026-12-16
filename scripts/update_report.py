@@ -3,14 +3,19 @@
 
 No requiere backend ni Cloud Functions: se autentica como un usuario administrador
 del portal, sube el archivo nuevo a la MISMA ruta de Storage del informe (lo
-sobrescribe), le vuelve a poner la etiqueta metadata.reportId (sin ella las reglas
-de Storage no dejan abrirlo a los clientes) y, si ese informe tiene un enlace
-público, refresca su URL para que siga funcionando.
+sobrescribe) y le vuelve a poner la etiqueta metadata.reportId (ya no decide el
+acceso, que verifica la Cloud Function urlTemporal, pero sirve para diagnóstico).
+
+El enlace público del informe (si tiene) sigue funcionando solo: apunta al
+informe, no a una URL de descarga. El token de descarga que Firebase crea al
+subir lo borra el trigger quitarTokenAlSubir (ver
+docs/DESPLIEGUE_enlaces_sin_token.md).
 
 Los informes encriptados (OpenPGP) solo se sobrescriben con un .gpg cifrado con
 contraseña (`gpg -c`); nunca con texto plano. Con un .gpg nuevo cambia la clave
-de sesión: si el informe tiene enlace público, hay que regenerarlo desde el portal
-(o reescribir el informe desde el portal, que la conserva).
+de sesión: si el informe tiene enlace público, el #k= del enlace ya no sirve y
+hay que volver a copiarlo desde el portal, con la clave (o reescribir el informe
+desde el portal, que la conserva).
 
 Solo usa la librería estándar de Python 3 (no hace falta `pip install`).
 
@@ -128,7 +133,7 @@ def list_reports(idtoken):
 
 
 def overwrite_file(storage_path, file_bytes, content_type, idtoken):
-    """Sube (sobrescribe) el archivo en la ruta dada. Devuelve la metadata (con downloadTokens)."""
+    """Sube (sobrescribe) el archivo en la ruta dada. Devuelve la metadata del objeto."""
     name = urllib.parse.quote(storage_path, safe="")
     return _request(
         f"{STOR}?name={name}",
@@ -155,10 +160,10 @@ def get_metadata(storage_path, idtoken):
 
 
 def tag_report_id(storage_path, report_id, idtoken, content_type=None):
-    """Pone metadata.reportId en el objeto (la regla de Storage la cruza con
-    userAccess/{uid}.reportIds). El PATCH agrega la clave sin tocar el resto de
-    la metadata ni el token de descarga; con content_type, también lo fija.
-    Devuelve la metadata resultante."""
+    """Pone metadata.reportId en el objeto (diagnóstico: el acceso lo verifica la
+    Cloud Function urlTemporal). El PATCH agrega la clave sin tocar el resto de
+    la metadata; con content_type, también lo fija. Devuelve la metadata
+    resultante."""
     name = urllib.parse.quote(storage_path, safe="")
     body = {"metadata": {"reportId": report_id}}
     if content_type:
@@ -179,24 +184,10 @@ def first_packet_tag(data):
     return (b & 0x3F) if b & 0x40 else ((b >> 2) & 0x0F)
 
 
-def build_download_url(storage_path, token):
-    name = urllib.parse.quote(storage_path, safe="")
-    return f"{STOR}/{name}?alt=media&token={token}"
-
-
 def patch_report_size(report_id, size, idtoken):
     _request(
         f"{FS}/reports/{report_id}?updateMask.fieldPaths=size",
         data={"fields": {"size": {"integerValue": str(size)}}},
-        headers={"Authorization": f"Bearer {idtoken}"},
-        method="PATCH",
-    )
-
-
-def patch_public_link_url(public_token, new_url, idtoken):
-    _request(
-        f"{FS}/publicLinks/{public_token}?updateMask.fieldPaths=url",
-        data={"fields": {"url": {"stringValue": new_url}}},
         headers={"Authorization": f"Bearer {idtoken}"},
         method="PATCH",
     )
@@ -262,18 +253,18 @@ def main():
 
     # 2) Sobrescribir el archivo en la misma ruta
     content_type = "application/pgp-encrypted" if encrypted else (mimetypes.guess_type(args.file)[0] or "text/html")
-    meta = overwrite_file(storage_path, data, content_type, idtoken)
+    overwrite_file(storage_path, data, content_type, idtoken)
     print(f"✅ Informe sobrescrito: '{fields.get('name', storage_path)}'  ({len(data)} bytes, {content_type})")
 
-    # 2b) Al sobrescribir, Storage reemplaza la metadata: sin la etiqueta
-    # reportId los clientes con acceso ya no podrían abrirlo. La volvemos a poner
-    # y verificamos con un GET.
+    # 2b) Al sobrescribir, Storage reemplaza la metadata: volvemos a poner la
+    # etiqueta reportId (diagnóstico; el acceso lo verifica urlTemporal).
     tag_report_id(storage_path, args.report_id, idtoken, content_type)
     check = get_metadata(storage_path, idtoken) or {}
     if (check.get("metadata") or {}).get("reportId") != args.report_id:
-        sys.exit("❌ El archivo se sobrescribió pero no quedó la etiqueta reportId: los clientes no "
-                 "podrán abrirlo. Corré scripts/etiquetar_informes.py para corregirlo.")
-    print("🏷  Etiqueta reportId verificada (los usuarios con acceso lo siguen abriendo).")
+        print("⚠ No quedó la etiqueta reportId (no afecta el acceso). "
+              "Podés corregirla con scripts/etiquetar_informes.py.")
+    else:
+        print("🏷  Etiqueta reportId verificada.")
 
     # 3) Actualizar el tamaño en la metadata del informe (columna 'Tamaño' del panel)
     try:
@@ -281,20 +272,13 @@ def main():
     except SystemExit as e:
         print(f"⚠ No se pudo actualizar el tamaño en la metadata: {e}")
 
-    # 4) Si tiene enlace público, refrescar su URL (el token de descarga cambió al sobrescribir)
-    if public_token:
-        tokens = str(check.get("downloadTokens") or meta.get("downloadTokens") or "")
-        token = tokens.split(",")[0] if tokens else ""
-        if token:
-            patch_public_link_url(public_token, build_download_url(storage_path, token), idtoken)
-            if encrypted:
-                print("🔗 Enlace público apuntado al archivo nuevo. ⚠ El .gpg nuevo tiene otra clave de sesión: el #k= "
-                      "del enlace ya no sirve. Regeneralo desde el portal (🔗 Link público, con la clave) y volvé a enviarlo.")
-            else:
-                print("🔗 Enlace público actualizado (sigue funcionando con el contenido nuevo).")
-        else:
-            print("⚠ No se obtuvo el token de descarga nuevo. Regenerá el enlace público "
-                  "desde el panel de administración para que apunte al contenido actualizado.")
+    # 4) El enlace público (si tiene) no se toca: apunta al informe y la Cloud
+    # Function abrirEnlacePublico firma la ruta en cada apertura.
+    if public_token and encrypted:
+        print("🔗 ⚠ El .gpg nuevo tiene otra clave de sesión: el #k= del enlace público ya no sirve. "
+              "Copiá el enlace nuevo desde el portal (🔗 Link público, con la clave) y volvé a enviarlo.")
+    elif public_token:
+        print("🔗 El enlace público sigue funcionando con el contenido nuevo.")
 
     print("Listo.")
 

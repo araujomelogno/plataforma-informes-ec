@@ -74,25 +74,12 @@ service cloud.firestore {
     }
 
     // ── Colección: publicLinks (enlaces públicos a informes) ──
-    // Lectura de UN enlace (get) abierta a cualquiera (sin login): así el enlace
-    // público funciona desde cualquier navegador conociendo su token. Listar la
-    // colección es solo del admin: si no, cualquiera podía obtener las URLs de
-    // todos los enlaces. El documento guarda la URL de descarga (pública por su
-    // token) y el nombre del informe; nunca la clave de un informe encriptado.
-    // Crear / eliminar: solo el admin.
-    // Actualizar: el admin puede todo; un visitante anónimo SOLO puede sumar 1
-    // al contador de accesos y refrescar la fecha del último acceso (no puede
-    // tocar la URL, el nombre ni desactivar el enlace).
+    // Solo el admin. El visitante sin login abre el enlace a través de la Cloud
+    // Function abrirEnlacePublico, que verifica que siga activo, firma una URL
+    // de vida corta y suma el contador. El doc guarda el id y el nombre del
+    // informe, nunca una URL de descarga ni la clave de un informe encriptado.
     match /publicLinks/{token} {
-      allow get:    if true;
-      allow list:   if isAdmin();
-      allow create: if isAdmin();
-      allow delete: if isAdmin();
-      allow update: if isAdmin() || (
-        request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['hitCount', 'lastAccessAt']) &&
-        request.resource.data.hitCount == resource.data.get('hitCount', 0) + 1
-      );
+      allow read, write: if isAdmin();
     }
 
     // ── Colección: userAccess ──

@@ -23,7 +23,7 @@
              query, where, orderBy, limit, writeBatch, serverTimestamp, increment, deleteField, onSnapshot,
              arrayUnion, arrayRemove }
       from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-firestore.js';
-    import { getStorage, connectStorageEmulator, ref as storageRef, uploadBytesResumable, getDownloadURL, deleteObject }
+    import { getStorage, connectStorageEmulator, ref as storageRef, uploadBytesResumable, deleteObject }
       from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-storage.js';
     import { getFunctions, connectFunctionsEmulator, httpsCallable }
       from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-functions.js';
@@ -100,6 +100,9 @@
       const db = { collection: wrapCollection, batch: wrapBatch };
 
       // ── Fachada Storage (forma "compat") ──
+      // Sin la URL de descarga de Firebase: lleva un token permanente que sirve
+      // para cualquiera. Para abrir o descargar se usa abrirArchivo() (URL
+      // firmada de vida corta de la Cloud Function urlTemporal).
       const storage = {
         ref: (path) => {
           const r = storageRef(mStorage, path);
@@ -107,7 +110,6 @@
             // uploadBytesResumable devuelve un UploadTask cuyo .on('state_changed', …)
             // tiene exactamente la misma firma que en compat.
             put: (file, meta) => uploadBytesResumable(r, file, meta),
-            getDownloadURL: () => getDownloadURL(r),
             delete: () => deleteObject(r),
           };
         },
@@ -1655,28 +1657,25 @@ async function renderPublicView(token) {
   loading.innerHTML = `<div style="text-align:center"><div style="font-size:2rem;margin-bottom:.6rem">📄</div>Cargando informe…</div>`;
   document.body.appendChild(loading);
 
+  // La Cloud Function abrirEnlacePublico verifica que el enlace siga activo,
+  // suma el contador y devuelve una URL firmada de vida corta. El navegador ya
+  // no lee publicLinks (las reglas solo se lo permiten al admin).
   let data;
   try {
-    const snap = await db.collection('publicLinks').doc(token).get();
-    if (!snap.exists) {
-      return showPublicMessage('🔒', 'Enlace no disponible',
-        'Este enlace público no existe o fue desactivado por el administrador.');
-    }
-    data = snap.data();
-    if (data.enabled === false) {
+    data = await abrirArchivo({ token });
+  } catch (e) {
+    const motivo = errorReason(e);
+    if (motivo === 'desactivado') {
       return showPublicMessage('🔒', 'Enlace desactivado',
         'Este enlace público fue desactivado por el administrador.');
     }
-  } catch (e) {
+    if (motivo === 'inexistente' || /not-found/.test(String(e && e.code))) {
+      return showPublicMessage('🔒', 'Enlace no disponible',
+        'Este enlace público no existe o fue desactivado por el administrador.');
+    }
     return showPublicMessage('⚠️', 'No se pudo cargar',
       'Ocurrió un error al abrir el informe. Intentá de nuevo más tarde.');
   }
-  // Registro liviano del acceso público: contador + fecha del último acceso.
-  // Fire-and-forget: no bloquea la apertura del informe si falla.
-  db.collection('publicLinks').doc(token).update({
-    hitCount: firebase.firestore.FieldValue.increment(1),
-    lastAccessAt: firebase.firestore.FieldValue.serverTimestamp()
-  }).catch(() => {});
 
   // Sin marca de agua ni restricciones: es una vista pública explícita.
   const pubOpts = { watermark: false, noPrint: false, noDownload: false, noCopy: false };
@@ -1686,7 +1685,7 @@ async function renderPublicView(token) {
     // navegador no manda al servidor. Sin #k (o si no sirve) se ofrece ingresar
     // la clave del informe.
     let bytes;
-    try { bytes = new Uint8Array(await fetchBytes(freshUrl(data.url))); }
+    try { bytes = new Uint8Array(await fetchBytes(data.url)); }
     catch (e) {
       return showPublicMessage('⚠️', 'No se pudo cargar', 'Ocurrió un error al abrir el informe. Intentá de nuevo más tarde.');
     }
@@ -1709,7 +1708,7 @@ async function renderPublicView(token) {
     return;
   }
   const l = document.getElementById('public-loading'); if (l) l.remove();
-  await openViewer(data.url, name, pubOpts, null, null);
+  await openViewer({ url: data.url, ref: { token } }, name, pubOpts, null, null);
 }
 
 function showPublicMessage(icon, title, text) {
@@ -2053,7 +2052,7 @@ function renderReportsTable() {
           <td><div class="td-actions">
             <button class="btn btn-outline btn-sm" onclick="previewReport('${r.storagePath}','${esc(r.name)}','${r.id}')">👁 Ver</button>
             <button class="btn btn-outline btn-sm" onclick="downloadReport('${r.storagePath}','${esc(r.name)}','${r.id}')">⬇ Descargar</button>
-            ${r.encrypted ? `<button class="btn btn-outline btn-sm" title="El archivo cifrado tal como está guardado: se abre con gpg -d y la clave" onclick="downloadEncryptedRaw('${r.storagePath}','${esc(r.name)}')">🔐 Descargar cifrado (.gpg)</button>` : ''}
+            ${r.encrypted ? `<button class="btn btn-outline btn-sm" title="El archivo cifrado tal como está guardado: se abre con gpg -d y la clave" onclick="downloadEncryptedRaw('${r.id}','${esc(r.name)}')">🔐 Descargar cifrado (.gpg)</button>` : ''}
             <button class="btn btn-outline btn-sm" onclick="goToReportStats('${r.id}','${esc(r.name)}')">📈 Estadísticas</button>
             <button class="btn btn-outline btn-sm" onclick="openReportUsersModal('${r.id}','${esc(r.name)}')">👥 Usuarios</button>
             <button class="btn btn-outline btn-sm" onclick="startOverwrite('${r.id}','${r.storagePath}','${esc(r.name)}')">🔄 Reescribir</button>
@@ -2151,12 +2150,25 @@ function encryptBlockReason(file) {
   return '';
 }
 
+// Al subir un PowerPoint: el visor (PPTXjs) no usa las fuentes del archivo y
+// dibuja con defectos algunas formas. Se avisa una vez; "No volver a mostrar"
+// queda en este navegador.
+function avisoFidelidadPptx(files) {
+  if (!files.some(f => /\.pptx?$/i.test(f.name))) return;
+  try { if (localStorage.getItem('aviso.pptx') === 'no') return; } catch (e) {}
+  const seguir = confirm('Los PowerPoint se ven con menor fidelidad que en PowerPoint. ' +
+    'Para presentaciones de resultados, recomendamos subir el PDF.\n\n' +
+    'Aceptar: entendido.\nCancelar: entendido, no volver a mostrar este aviso.');
+  if (!seguir) { try { localStorage.setItem('aviso.pptx', 'no'); } catch (e) {} }
+}
+
 async function uploadFiles(files) {
   // Se acepta cualquier tipo de archivo. Los formatos con visor (HTML, PDF,
   // Word, PowerPoint, video) se muestran inline; el resto se ofrece para descarga.
   if (!files.length) return;
   const enc = encryptState();
   if (enc.on && !enc.valid) { encryptBlocksUpload(); return; }
+  avisoFidelidadPptx(files);
 
   // Un .gpg/.pgp se lee para saber qué es: con contraseña (`gpg -c`) se sube tal
   // cual como informe encriptado; cifrado para una clave GPG se rechaza (y no se
@@ -2749,7 +2761,7 @@ async function overwriteReport(target, file) {
       const C = await cifrado();
       showLoadingOverlay(target.name);
       let actual;
-      try { actual = await reportBytes(target.storagePath); } finally { hideLoadingOverlay(); }
+      try { actual = await reportBytes(target.reportId); } finally { hideLoadingOverlay(); }
       const clave = await askReportKey(target.name,
         async pw => ({ password: pw, sessionKey: (await C.descifrarConPassword(actual, pw)).sessionKey }),
         `Ingresá la clave de <b>${esc(target.name)}</b> para reescribirlo. El archivo nuevo se encripta con la misma clave.`);
@@ -2792,18 +2804,8 @@ async function overwriteReport(target, file) {
       updatedAt: firebase.firestore.FieldValue.serverTimestamp()
     });
 
-    // Si tiene enlace público, refrescamos su URL: al sobrescribir, Storage
-    // genera un token de descarga nuevo y la URL guardada deja de servir.
-    if (rep.publicToken) {
-      try {
-        const newUrl = await storage.ref(target.storagePath).getDownloadURL();
-        await db.collection('publicLinks').doc(rep.publicToken).update({ url: newUrl });
-      } catch (e2) {
-        console.error('No se pudo refrescar el enlace público:', e2);
-        alert('El informe se reescribió, pero no se pudo refrescar el enlace público automáticamente.\n\n' +
-          'Abrí "Link público" del informe y regeneralo para que apunte al contenido nuevo.');
-      }
-    }
+    // El enlace público (si tiene) sigue funcionando solo: apunta al informe,
+    // no a una URL de descarga, y la función firma la ruta en cada apertura.
 
     statusEl.textContent = `✅ "${target.name}" reescrito correctamente`;
     bar.style.width = '100%'; el('upload-pct').textContent = '100%';
@@ -2867,41 +2869,46 @@ async function previewReport(storagePath, name, reportId) {
     } catch (err) { alert('Error al cargar el informe: ' + (err.message || err)); }
     return;
   }
+  await abrirEnVisor({ reportId }, name, opts, currentUser && currentUser.email);
+}
+
+// Vista previa de un documento subido por un cliente (el dueño o el admin).
+async function previewClientDoc(clientDocId, name) {
+  const opts = { watermark: false, noPrint: false, noDownload: false, noCopy: false };
+  await abrirEnVisor({ clientDocId }, name, opts, currentUser && currentUser.email);
+}
+
+// Pide la URL firmada y abre el visor. `ref`: { reportId } | { clientDocId }.
+async function abrirEnVisor(ref, name, opts, viewerEmail, reportId) {
   showLoadingOverlay(name);
   try {
-    const url = await storage.ref(storagePath).getDownloadURL();
-    await openViewer(url, name, opts, currentUser && currentUser.email);
-  } catch (err) {
-    alert('Error al cargar el informe: ' + (err.message || err));
-  } finally {
+    const r = await abrirArchivo(ref);
     hideLoadingOverlay();
+    await openViewer({ url: r.url, ref }, name, opts, viewerEmail, reportId);
+  } catch (err) {
+    hideLoadingOverlay();
+    if (errorReason(err) === 'vencido') return showAccessExpired();
+    alert('Error al cargar el informe: ' + mensajeErrorArchivo(err));
   }
 }
 
-// Descarga el contenido de una URL con el nombre indicado. La URL de Storage es
-// de otro origen (el atributo download no renombra cross-origin), así que bajamos
-// el contenido como blob y usamos un object URL, que sí respeta el nombre. Requiere
-// el CORS del bucket ya configurado (el mismo que usa el visor). Si falla el fetch
-// (p.ej. CORS), abre la URL directamente como último recurso.
-async function downloadBlobUrl(url, name) {
-  url = freshUrl(url);   // evita bajar una versión vieja desde la caché
-  try {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    const blob = await resp.blob();
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objUrl;
-    a.download = name || 'archivo';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-  } catch (err) {
-    // Sin CORS no se puede leer el blob: abrimos la URL (el navegador la descarga
-    // si el content-type es octet-stream, o la muestra en una pestaña nueva).
-    window.open(url, '_blank', 'noopener');
+// Descarga por URL firmada. La función la firma con Content-Disposition:
+// attachment y el nombre original, así que el navegador baja el archivo sin
+// salir del portal (target _blank por las dudas: nunca reemplaza la página).
+function descargarUrl(url) {
+  const a = document.createElement('a');
+  a.href = url; a.target = '_blank'; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+// Pide una URL de descarga nueva (respeta el bloqueo de descarga en el servidor).
+async function descargarArchivo(ref, name) {
+  showLoadingOverlay(name);
+  try { descargarUrl((await abrirArchivo(ref, true)).url); }
+  catch (err) {
+    if (errorReason(err) === 'vencido') showAccessExpired();
+    else alert('Error al descargar: ' + mensajeErrorArchivo(err));
   }
+  finally { hideLoadingOverlay(); }
 }
 // Descarga un informe/documento por su ruta de Storage, con su nombre original.
 async function downloadReport(storagePath, name, reportId) {
@@ -2914,21 +2921,13 @@ async function downloadReport(storagePath, name, reportId) {
     } catch (err) { alert('Error al descargar el informe: ' + (err.message || err)); }
     return;
   }
-  showLoadingOverlay(name);
-  try {
-    const url = await storage.ref(storagePath).getDownloadURL();
-    await downloadBlobUrl(url, name);
-  } catch (err) {
-    alert('Error al descargar el informe: ' + (err.message || err));
-  } finally {
-    hideLoadingOverlay();
-  }
+  await descargarArchivo({ reportId }, name);
 }
 
 // El archivo tal como está en Storage (cifrado, .gpg): se abre con `gpg -d` y la clave.
-async function downloadEncryptedRaw(storagePath, name) {
+async function downloadEncryptedRaw(reportId, name) {
   showLoadingOverlay(name);
-  try { saveBytes(await reportBytes(storagePath), name + '.gpg'); }
+  try { saveBytes(await reportBytes(reportId), name + '.gpg'); }
   catch (err) { alert('Error al descargar el informe: ' + (err.message || err)); }
   finally { hideLoadingOverlay(); }
 }
@@ -2957,7 +2956,7 @@ async function cachedFragment(reportId) {
 // incorrecta recién se detecta al descifrar.
 async function unlockReportFragment(rep, password) {
   const C = await cifrado();
-  const { sessionKey } = await C.descifrarConPassword(await reportBytes(rep.storagePath), password);
+  const { sessionKey } = await C.descifrarConPassword(await reportBytes(rep.id), password);
   _sessionKeys.set(rep.id, sessionKey);
   return C.sessionKeyAFragmento(sessionKey);
 }
@@ -3090,12 +3089,11 @@ async function generatePublicLink(reportId, storagePath, name, frag) {
   if (rep.encrypted && !frag) return;   // sin la clave de sesión el enlace no abriría
   setLinkModalBody('<div class="loading">Generando enlace…</div>');
   try {
-    // La URL de descarga de Storage ya es pública (lleva su propio token), por lo
-    // que sirve para verlo sin login. La guardamos en el doc del enlace.
-    const url = await storage.ref(storagePath).getDownloadURL();
+    // El doc no guarda ninguna URL: el visitante abre el enlace a través de la
+    // Cloud Function abrirEnlacePublico, que firma una URL de vida corta.
     const token = randomToken();
     await db.collection('publicLinks').doc(token).set({
-      reportId, name, url, enabled: true, hitCount: 0,
+      reportId, name, enabled: true, hitCount: 0,
       // Solo la marca: la clave de sesión viaja en el #k= del enlace, nunca en Firestore.
       ...(rep.encrypted ? { encrypted: true } : {}),
       createdAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -4163,7 +4161,6 @@ function clearExpiry(userId, reportId, btn) {
 let _userReportsCont = 'user-reports-container';
 const userIsAdmin = () => !!(currentUserData && currentUserData.role === 'admin');
 let _accesoUnsub = null;          // deja de escuchar accesoEfectivo/{uid}
-let _myDirectIds = new Set();     // userAccess/{uid}.reportIds (C6: reintentos)
 function stopAccessListener() { if (_accesoUnsub) { _accesoUnsub(); _accesoUnsub = null; } }
 
 // Lee el acceso efectivo del usuario (accesoEfectivo/{uid}: informes directos +
@@ -4180,7 +4177,6 @@ async function loadUserReports(containerId = 'user-reports-container') {
     const accessSnap = await db.collection('userAccess').doc(currentUser.uid).get();
     ua = accessSnap.exists ? accessSnap.data() : {};
   } catch (e) { ua = {}; }
-  _myDirectIds = new Set(ua.reportIds || []);
   let first = true;
   _accesoUnsub = db.collection('accesoEfectivo').doc(currentUser.uid).onSnapshot(
     snap => {
@@ -4325,31 +4321,44 @@ async function openUserReport(storagePath, name, reportId) {
     } catch (err) { alert('Error al cargar el informe: ' + (err.message || err)); }
     return;
   }
-  showLoadingOverlay(name);
-  try {
-    const url = await reportDownloadURL(storagePath, reportId);
-    await openViewer(url, name, opts, currentUser && currentUser.email, reportId);
-  } catch (err) {
-    alert('Error al cargar el informe: ' + (err.message || err));
-  } finally {
-    hideLoadingOverlay();
-  }
+  await abrirEnVisor({ reportId }, name, opts, currentUser && currentUser.email, reportId);
 }
 
-// C6: la regla de Storage lee accesoEfectivo, que la Cloud Function recalcula
-// 1–3 s después de una asignación. Si el informe sí está asignado
-// (userAccess.reportIds) pero Storage todavía no lo deja leer, se reintenta
-// 3 veces (1, 2 y 4 s) antes de mostrar el error.
-async function reportDownloadURL(storagePath, reportId) {
-  const waits = [1000, 2000, 4000];
+/* ── Apertura de archivos: URLs firmadas de vida corta ──
+   El portal ya no usa la URL de descarga de Firebase (lleva un token permanente
+   que sirve para cualquiera que la tenga). Cada apertura o descarga pide a la
+   Cloud Function urlTemporal (o abrirEnlacePublico, en modo enlace público) una
+   URL firmada de 5 minutos (60 para video), que se emite después de verificar
+   el acceso en el servidor: asignación, caducidad y bloqueo de descarga. Una
+   asignación recién hecha abre al primer intento (la función recalcula el
+   acceso si hace falta).
+   `ref`: { reportId } | { clientDocId } | { token } (enlace público).
+   Una URL firmada no admite parámetros extra (cambiaría la firma): no pasarla
+   por nada que le agregue un ?v=. */
+async function abrirArchivo(ref, descarga, extra) {
+  const fn = ref.token ? 'abrirEnlacePublico' : 'urlTemporal';
+  const data = Object.assign({}, ref, descarga ? { descarga: true } : {}, extra || {});
+  const waits = [800, 2000];
   for (let i = 0; ; i++) {
-    try { return await storage.ref(storagePath).getDownloadURL(); }
+    try { return await callFn(fn, data); }
     catch (e) {
-      if (!(e && e.code === 'storage/unauthorized' && reportId && _myDirectIds.has(reportId)) || i >= waits.length) throw e;
-      setLoadingTitle('Preparando el acceso…');
+      // Se reintenta solo ante errores de red o del servidor, nunca un permiso negado.
+      const transitorio = /unavailable|internal|deadline-exceeded|unknown/.test(String(e && e.code));
+      if (!transitorio || i >= waits.length) throw e;
       await new Promise(res => setTimeout(res, waits[i]));
     }
   }
+}
+// Motivo que manda la función en `details` ('vencido', 'descarga-bloqueada',
+// 'desactivado', 'inexistente'), o null.
+function errorReason(e) { return (e && e.details && e.details.reason) || null; }
+function mensajeErrorArchivo(e) {
+  const motivo = errorReason(e);
+  if (motivo === 'descarga-bloqueada') return 'La descarga de este informe está deshabilitada.';
+  if (motivo === 'vencido') return 'Tu acceso a este informe venció.';
+  if (/permission-denied/.test(String(e && e.code))) return 'No tenés acceso a este archivo.';
+  if (/not-found/.test(String(e && e.code))) return 'El archivo ya no existe.';
+  return (e && e.message) || String(e);
 }
 
 /* ── Documentos subidos por el CLIENTE ── */
@@ -4448,7 +4457,7 @@ function renderMyClientDocs() {
           <td style="color:var(--gray)">${fmtSize(d.size)}</td>
           <td style="color:var(--gray)">${fmtDate(d.createdAt)}</td>
           <td><div class="td-actions">
-            <button class="btn btn-outline btn-sm" onclick="previewReport('${d.storagePath}','${esc(d.name)}')">👁 Ver</button>
+            <button class="btn btn-outline btn-sm" onclick="previewClientDoc('${d.id}','${esc(d.name)}')">👁 Ver</button>
             <button class="btn btn-danger btn-sm" onclick="deleteMyClientDoc('${d.id}','${d.storagePath}')">🗑</button>
           </div></td>
         </tr>`).join('')}
@@ -4499,7 +4508,7 @@ function renderClientDocsTable() {
           <td style="color:var(--gray)">${fmtSize(d.size)}</td>
           <td style="color:var(--gray)">${fmtDate(d.createdAt)}</td>
           <td><div class="td-actions">
-            <button class="btn btn-outline btn-sm" onclick="previewReport('${d.storagePath}','${esc(d.name)}')">👁 Ver</button>
+            <button class="btn btn-outline btn-sm" onclick="previewClientDoc('${d.id}','${esc(d.name)}')">👁 Ver</button>
             <button class="btn btn-danger btn-sm" onclick="deleteClientDoc('${d.id}','${d.storagePath}')">🗑</button>
           </div></td>
         </tr>`).join('')}
@@ -4545,18 +4554,17 @@ function showLoadingOverlay(fileName) {
   return ov;
 }
 
-function setLoadingTitle(text) {
-  const h = document.querySelector('#loading-overlay h3'); if (h) h.textContent = text;
-}
-
 function hideLoadingOverlay() {
   const ov = document.getElementById('loading-overlay');
   if (!ov) return;
   clearInterval(ov._interval);
-  const bar = document.getElementById('loading-bar');
-  const pct = document.getElementById('loading-pct');
-  if (bar) bar.style.width = '100%';
-  if (pct) pct.textContent = '100%';
+  // Sin el id ya mismo: si se abre otro archivo en estos 250 ms, su overlay es
+  // el que se busca después (si no, quedaba abierto tapando el visor).
+  ov.removeAttribute('id');
+  const bar = ov.querySelector('#loading-bar');
+  const pct = ov.querySelector('#loading-pct');
+  if (bar) { bar.removeAttribute('id'); bar.style.width = '100%'; }
+  if (pct) { pct.removeAttribute('id'); pct.textContent = '100%'; }
   setTimeout(() => ov.remove(), 250);
 }
 
@@ -4569,13 +4577,9 @@ function hideLoadingOverlay() {
 ══════════════════════════════════════ */
 let _viewerCleanup = null;
 
-// Al "Reescribir" un informe su URL de Storage puede quedar igual, y el navegador
-// seguía mostrando la copia vieja de su caché (había que borrar los datos de
-// navegación). Un parámetro distinto en cada apertura obliga a pedir el contenido
-// actual; Storage ignora los parámetros que no conoce.
-function freshUrl(url) {
-  return url + (url.includes('?') ? '&' : '?') + 'v=' + Date.now();
-}
+// La caché ya no es un problema al "Reescribir" un informe: cada apertura usa
+// una URL firmada nueva (distinta de la anterior). No se le agrega ningún
+// parámetro: cambiaría la firma y Storage respondería 403.
 
 /* ── Informes encriptados (cifrado.js: OpenPGP simétrico, igual que `gpg -c`) ──
    El módulo (y OpenPGP.js, en vendor/) se carga recién cuando hace falta. La
@@ -4586,10 +4590,10 @@ function freshUrl(url) {
 let _cifradoMod = null;
 function cifrado() { return _cifradoMod || (_cifradoMod = import('/cifrado.js')); }
 
-// Bytes actuales (sin caché) de un archivo de reports/ por su ruta de Storage.
-async function reportBytes(storagePath, reportId) {
-  const url = await reportDownloadURL(storagePath, reportId);
-  return new Uint8Array(await fetchBytes(freshUrl(url)));
+// Bytes actuales de un informe (para los encriptados: el .gpg tal como está).
+async function reportBytes(reportId) {
+  const r = await abrirArchivo({ reportId });
+  return new Uint8Array(await fetchBytes(r.url));
 }
 
 // Modal de clave. `intentar(clave)` descifra y devuelve el resultado; si tira
@@ -4645,7 +4649,7 @@ function closeKeyModal() { const m = el('key-modal'); if (m) m.remove(); }
 async function decryptReport(rep) {
   showLoadingOverlay(rep.name);
   let data;
-  try { data = await reportBytes(rep.storagePath, rep.id); }
+  try { data = await reportBytes(rep.id); }
   finally { hideLoadingOverlay(); }
   const C = await cifrado();
   const out = (r) => ({ bytes: r.bytes, name: rep.name, gpgBytes: data });
@@ -4687,12 +4691,15 @@ function viewerBlobUrl(bytes, type) {
 function downloadViewerMem() { if (_viewerMem) saveBytes(_viewerMem.bytes, _viewerMem.name); }
 function downloadViewerGpg() { if (_viewerMem && _viewerMem.gpgBytes) saveBytes(_viewerMem.gpgBytes, _viewerMem.name + '.gpg'); }
 
-// `src` es la URL de Storage (como siempre) o, para un informe encriptado ya
-// descifrado, { bytes, name, gpgBytes? }: el contenido en memoria. El visor se
-// elige con fileKind(name), con el nombre sin .gpg.
+// `src` es { url, ref }: la URL firmada y de dónde pedir otra (`ref` de
+// abrirArchivo, para descargar o renovar la de un video), o, para un informe
+// encriptado ya descifrado, { bytes, name, gpgBytes? }: el contenido en
+// memoria. El visor se elige con fileKind(name), con el nombre sin .gpg.
+let _viewerRemote = null;   // { ref, name } del archivo remoto que muestra el visor
 async function openViewer(src, name, opts, viewerEmail, reportId) {
-  const mem = (src && typeof src === 'object') ? src : null;
-  let url = mem ? null : freshUrl(src);
+  const mem = (src && src.bytes) ? src : null;
+  let url = mem ? null : src.url;
+  _viewerRemote = mem ? null : { ref: src.ref, name };
   opts = mergeOpts(opts);
   const ext = extOf(name);
   const kind = fileKind(name);
@@ -4709,7 +4716,7 @@ async function openViewer(src, name, opts, viewerEmail, reportId) {
   const dlLink = opts.noDownload ? '' : mem
     ? `<button class="btn btn-outline-dark btn-sm" onclick="downloadViewerMem()">⬇ Descargar</button>` +
       (mem.gpgBytes ? `<button class="btn btn-outline-dark btn-sm" onclick="downloadViewerGpg()" title="El archivo cifrado: se abre con gpg -d y la clave">🔐 Descargar cifrado (.gpg)</button>` : '')
-    : `<a href="${url}" target="_blank" rel="noopener" class="btn btn-outline-dark btn-sm">↗ Abrir / Descargar</a>`;
+    : `<button class="btn btn-outline-dark btn-sm" onclick="downloadViewerRemote()">⬇ Descargar</button>`;
 
   // En modo enlace público no hay "atrás": mostramos una etiqueta en su lugar.
   const backBtn = _publicMode
@@ -4742,37 +4749,67 @@ async function openViewer(src, name, opts, viewerEmail, reportId) {
       setupDashboardAnalytics(ifr, reportId, name);
       setupPortalParams(ifr);
     } else if (kind === 'video') {
-      renderVideo(url, content, opts);
+      // La URL del video dura 60 min: al vencer, el reproductor pide otra.
+      const ref = src.ref;
+      renderVideo(url, content, opts, mem || !ref ? null
+        : async () => (await abrirArchivo(ref, false, ref.token ? { renovacion: true } : null)).url);
     } else if (ext === 'pdf') {
       await renderPdf(mem ? mem.bytes.slice() : url, content);
     } else if (ext === 'docx') {
       await renderDocx(mem ? mem.bytes.slice() : url, content);
     } else if (ext === 'pptx') {
-      await renderPptx(url, content);
+      // PPTXjs procesa de forma asíncrona: sus errores no llegan a este catch.
+      await renderPptx(url, content, (err) => mostrarErrorVisor(content, err, opts, mem, reportId, name));
     } else if (kind === 'download' || mem) {
       // Formato sin visor (o .doc/.ppt descifrado): se ofrece la descarga
       // (respetando "bloquear descarga").
       content.innerHTML = downloadOnlyView(name, opts);
-      const btn = content.querySelector('#viewer-dl-btn');
-      if (btn) btn.onclick = () => mem ? downloadViewerMem() : downloadBlobUrl(url, name);
+      cablearDescarga(content, mem);
     } else {
-      content.innerHTML = legacyFallback(name, url, opts);  // .doc / .ppt antiguos
+      content.innerHTML = legacyFallback(name, opts);  // .doc / .ppt antiguos
+      cablearDescarga(content, mem);
     }
   } catch (err) {
     console.error('Error al renderizar el documento:', err);
-    content.innerHTML = renderErrorHTML(err, mem ? null : url, opts);
-    const btn = mem && !opts.noDownload && content.querySelector('#viewer-dl-btn');
-    if (btn) btn.onclick = downloadViewerMem;
+    mostrarErrorVisor(content, err, opts, mem);
+  }
+}
+
+// El botón #viewer-dl-btn del contenido del visor: baja el archivo descifrado
+// (en memoria) o pide una URL de descarga nueva.
+function cablearDescarga(content, mem) {
+  const btn = content.querySelector('#viewer-dl-btn');
+  if (btn) btn.onclick = mem ? downloadViewerMem : downloadViewerRemote;
+}
+function downloadViewerRemote() {
+  if (_viewerRemote && _viewerRemote.ref) descargarArchivo(_viewerRemote.ref, _viewerRemote.name);
+}
+function mostrarErrorVisor(content, err, opts, mem, reportId, name) {
+  content.innerHTML = renderErrorHTML(err, opts);
+  cablearDescarga(content, mem);
+  // D2: un PowerPoint que no se pudo mostrar queda registrado (Métricas), para
+  // saber qué presentaciones conviene volver a subir en PDF.
+  if (reportId && name && /\.pptx$/i.test(name) && currentUser) {
+    db.collection('dashboardEvents').add({
+      uid: currentUser.uid, email: currentUser.email,
+      role: (currentUserData && currentUserData.role) || 'user',
+      reportId, reportName: name, sessionId: currentSessionId || null,
+      event: 'pptx-error', tipo: 'pptx-error',
+      mensaje: String((err && err.message) || err).slice(0, 300),
+      at: firebase.firestore.FieldValue.serverTimestamp()
+    }).catch(() => {});
   }
 }
 
 function closeViewer() {
+  detenerVigilanciaPptx();
   teardownProtections();
   const v = document.getElementById('viewer');
   if (v) v.remove();
   _viewerBlobUrls.forEach(u => URL.revokeObjectURL(u));
   _viewerBlobUrls = [];
   _viewerMem = null;
+  _viewerRemote = null;
 }
 
 // Recibe los eventos de analítica que el dashboard (iframe) manda por postMessage
@@ -4867,7 +4904,7 @@ async function fetchBytes(url) {
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return await r.arrayBuffer();
 }
-function renderVideo(url, content, opts) {
+function renderVideo(url, content, opts, renovar) {
   // Reproducción nativa e inline. Sin librerías ni CORS (como el iframe).
   // Con descarga bloqueada: se oculta el botón de descarga de los controles y
   // el clic derecho (a nivel del visor). Es disuasivo, no infalible.
@@ -4879,6 +4916,32 @@ function renderVideo(url, content, opts) {
       Tu navegador no puede reproducir este video.
     </video>
   </div>`;
+  if (renovar) renovarVideoAlVencer(content.querySelector('video'), renovar);
+}
+// La URL firmada del video dura 60 minutos: el navegador pide el video por
+// partes (Range), y una parte pedida después de que vence da 403. Ante un error
+// del reproductor se pide una URL nueva y se sigue desde el mismo segundo. Si
+// falla 3 veces seguidas sin avanzar, se deja el error a la vista.
+function renovarVideoAlVencer(video, renovar) {
+  if (!video) return;
+  let fallos = 0, ultimo = -1, renovando = false;
+  video.addEventListener('timeupdate', () => { if (video.currentTime > ultimo + 1) fallos = 0; });
+  video.addEventListener('error', async () => {
+    if (renovando || fallos >= 3 || !video.isConnected) return;
+    renovando = true; fallos++;
+    const t = video.currentTime, seguia = !video.paused || video.autoplay;
+    ultimo = t;
+    try {
+      video.src = await renovar();
+      video.addEventListener('loadedmetadata', () => {
+        try { video.currentTime = t; } catch (e) {}
+        if (seguia || t > 0) video.play().catch(() => {});
+      }, { once: true });
+      video.load();
+    } catch (e) {
+      console.error('[visor video] no se pudo renovar la URL:', e);
+    } finally { renovando = false; }
+  });
 }
 // renderPdf / renderDocx reciben la URL o los bytes ya en memoria (informe descifrado).
 async function renderPdf(src, content) {
@@ -4907,7 +4970,45 @@ async function renderDocx(src, content) {
   const target = document.createElement('div'); target.className = 'docx-wrap'; content.appendChild(target);
   await window.docx.renderAsync(data, target);
 }
-async function renderPptx(url, content) {
+// PPTXjs procesa el archivo de forma asíncrona y no devuelve una promesa: si
+// lanza una excepción (un .pptx que no sabe leer), el visor quedaba en
+// "Loading... (1%)" para siempre. Mientras el visor de PowerPoint está abierto
+// se escuchan los errores de la página: si vienen de PPTXjs (pptxjs /
+// divs2slides, por archivo o pila), o si a los 45 s no apareció ninguna
+// diapositiva, se llama a `fallar(err)` una sola vez. closeViewer() saca los
+// oyentes, así un error posterior en otra parte del portal no los dispara.
+const PPTX_TIMEOUT_MS = 45000;
+let _pptxWatch = null;
+function detenerVigilanciaPptx() { if (_pptxWatch) { _pptxWatch(); _pptxWatch = null; } }
+function vigilarPptx(content, fallar, timeoutMs) {
+  detenerVigilanciaPptx();
+  const dePptx = (t) => /pptxjs|divs2slides/i.test(String(t || ''));
+  const fin = (causa) => {
+    detenerVigilanciaPptx();
+    console.error('[visor pptx]', causa);
+    const err = new Error('La presentación no se pudo mostrar en el visor.');
+    err.pptx = true; err.cause = causa;
+    fallar(err);
+  };
+  const alError = (ev) => {
+    if (dePptx(ev.filename) || dePptx(ev.error && ev.error.stack)) fin(ev.error || new Error(ev.message));
+  };
+  const alRechazo = (ev) => {
+    const r = ev.reason;
+    if (dePptx(r && r.stack)) fin(r);
+  };
+  window.addEventListener('error', alError);
+  window.addEventListener('unhandledrejection', alRechazo);
+  const timer = setTimeout(() => {
+    if (!content.querySelector('#pptx-result .slide')) fin(new Error('Tiempo de espera agotado: ninguna diapositiva en ' + Math.round((timeoutMs || PPTX_TIMEOUT_MS) / 1000) + ' s.'));
+  }, timeoutMs || PPTX_TIMEOUT_MS);
+  _pptxWatch = () => {
+    clearTimeout(timer);
+    window.removeEventListener('error', alError);
+    window.removeEventListener('unhandledrejection', alRechazo);
+  };
+}
+async function renderPptx(url, content, fallar) {
   // El orden importa: PPTXjs depende de jQuery, JSZip (2.x), JSZipUtils, FileReaderJS y (para gráficos) d3 + nv.d3.
   await loadScript(LIB.jquery);
   await useJSZip(LIB.jszip2, '__jszip2');    // PPTXjs usa la API de JSZip 2.x (new JSZip / .load)
@@ -4921,13 +5022,14 @@ async function renderPptx(url, content) {
   await loadScript(LIB.divs2slides);
   window.JSZip = window.__jszip2;            // asegurar 2.x justo antes de renderizar
   content.innerHTML = '<div id="pptx-result" class="pptx-wrap"></div>';
+  if (fallar) vigilarPptx(content, fallar);
   // PPTXjs renderiza de forma asíncrona (no devuelve promesa); las diapositivas aparecen a medida que procesa.
-  window.jQuery('#pptx-result').pptxToHtml({ pptxFileUrl: url, slideMode: false, keyBoardShortCut: false });
+  window.jQuery(content.querySelector('#pptx-result')).pptxToHtml({ pptxFileUrl: url, slideMode: false, keyBoardShortCut: false });
 }
-function legacyFallback(name, url, opts) {
+function legacyFallback(name, opts) {
   const dl = opts.noDownload
     ? '<p style="font-size:.8rem;color:var(--gray)">La descarga está deshabilitada para este documento.</p>'
-    : `<a class="btn btn-orange" href="${url}" target="_blank" rel="noopener">⬇ Descargar ${esc(name)}</a>`;
+    : `<button id="viewer-dl-btn" class="btn btn-orange">⬇ Descargar ${esc(name)}</button>`;
   return `<div class="empty" style="padding:3rem">
     <div class="empty-icon">${fileIcon(name)}</div>
     <p><strong>Formato antiguo (.${esc(extOf(name))})</strong></p>
@@ -4954,13 +5056,22 @@ function downloadOnlyView(name, opts) {
     ${dl}
   </div>`;
 }
-// Sin url (informe descifrado en memoria) el botón de descarga se cablea afuera.
-function renderErrorHTML(err, url, opts) {
+// El botón de descarga (#viewer-dl-btn) se cablea afuera (cablearDescarga).
+function renderErrorHTML(err, opts) {
   const msg = String(err && err.message || err);
-  const isCors = /Failed to fetch|NetworkError|CORS|TypeError/i.test(msg);
-  const dl = opts.noDownload ? '' : !url
-    ? `<button id="viewer-dl-btn" class="btn btn-orange">⬇ Descargar archivo</button>`
-    : `<a class="btn btn-orange" href="${url}" target="_blank" rel="noopener">⬇ Descargar archivo</a>`;
+  const isCors = /Failed to fetch|NetworkError|CORS/i.test(msg);
+  const dl = opts.noDownload ? ''
+    : `<button id="viewer-dl-btn" class="btn btn-orange">⬇ Descargar archivo</button>`;
+  if (err && err.pptx) {
+    return `<div class="empty" style="padding:3rem">
+    <div class="empty-icon">⚠️</div>
+    <p><strong>No se pudo mostrar la presentación en el visor.</strong></p>
+    <p style="font-size:.8rem;color:var(--gray);max-width:480px;margin:0 auto 1rem">
+      ${opts.noDownload ? 'Pedile al administrador' : 'Descargala para verla en PowerPoint, o pedile al administrador'} el informe en <b>PDF</b>.
+    </p>
+    ${dl}
+  </div>`;
+  }
   return `<div class="empty" style="padding:3rem">
     <div class="empty-icon">⚠️</div>
     <p><strong>No se pudo mostrar el documento en el visor.</strong></p>
@@ -5347,8 +5458,9 @@ function renderDashboardAnalytics() {
   const byReport = {};
   events.forEach(ev => {
     const r = ev.reportName || ev.reportId || '—';
-    if (!byReport[r]) byReport[r] = { opens: 0, sections: {}, activity: 0 };
+    if (!byReport[r]) byReport[r] = { opens: 0, sections: {}, activity: 0, pptxErrors: 0 };
     if (ev.event === 'open') { byReport[r].opens++; byReport[r].activity++; }
+    else if (ev.event === 'pptx-error') { byReport[r].pptxErrors++; byReport[r].activity++; }
     else if (ev.event === 'tab' && ev.section) {
       const s = byReport[r].sections[ev.section] || (byReport[r].sections[ev.section] = { visits: 0, totalMs: 0 });
       s.visits++; s.totalMs += (ev.dwellMs || 0);
@@ -5373,6 +5485,7 @@ function renderDashboardAnalytics() {
     }).join('') : '<tr><td colspan="4" style="color:var(--gray)">Sin datos de pestañas (el dashboard no envió secciones).</td></tr>';
     return `<div style="padding:1rem 1.5rem;border-bottom:1px solid var(--border)">
       <div style="font-weight:700;color:var(--dark);margin-bottom:.6rem">📊 ${esc(r)} · <span style="color:var(--gray);font-weight:600">${d.opens} apertura(s)</span></div>
+      ${d.pptxErrors ? `<div class="alert alert-error" style="margin:0 0 .6rem;font-size:.8rem">⚠️ El visor no pudo mostrar esta presentación ${d.pptxErrors} ${d.pptxErrors === 1 ? 'vez' : 'veces'}. Conviene subirla en PDF.</div>` : ''}
       <div style="overflow-x:auto"><table>
         <thead><tr><th>Pestaña / sección</th><th>Visitas</th><th>Tiempo total</th><th>Tiempo prom.</th></tr></thead>
         <tbody>${rowsHtml}</tbody></table></div>
@@ -5812,9 +5925,15 @@ function guessContentType(name) {
 /* ── PROTECCIONES: opciones por usuario+informe ── */
 // Valores con los que arranca cada asignación nueva (de un informe o de una
 // carpeta, desde Permisos o desde los modales "Usuarios"): marca de agua y
-// descarga bloqueada. El admin las cambia después por asignación. mergeOpts
-// usa estos mismos valores para lo que una asignación no tenga guardado.
-const DEFAULT_OPTS = { watermark: true, noPrint: false, noDownload: true, noCopy: false };
+// descarga habilitada. El admin las cambia después por asignación. mergeOpts
+// usa estos mismos valores para lo que una asignación no tenga guardado: antes
+// de desplegar este cambio, scripts/fijar_opciones_descarga.py escribe
+// noDownload: true explícito en las asignaciones que no tienen la clave, para
+// que no pasen de "bloqueada" a "habilitada" sin que nadie las toque.
+// "Bloquear descarga" se respeta también en el servidor (urlTemporal no firma
+// una descarga), pero quien ve un HTML puede guardarlo desde el navegador: es
+// una medida disuasiva.
+const DEFAULT_OPTS = { watermark: true, noPrint: false, noDownload: false, noCopy: false };
 const OPT_DEFS = [
   { key: 'watermark',  icon: '💧', label: 'Marca de agua (email · fecha)' },
   { key: 'noPrint',    icon: '🖨️', label: 'Bloquear impresión' },

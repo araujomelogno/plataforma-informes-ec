@@ -23,10 +23,12 @@ class ErrorPortal(Exception):
     """Error que se le devuelve al front. `codigo` es un código de
     `HttpsError` (`permission-denied`, `invalid-argument`, ...)."""
 
-    def __init__(self, codigo, mensaje):
+    def __init__(self, codigo, mensaje, detalles=None):
         super().__init__(mensaje)
         self.codigo = codigo
         self.mensaje = mensaje
+        # Llega al front en `error.details` (p. ej. `{"reason": "vencido"}`).
+        self.detalles = detalles
 
 
 _EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")

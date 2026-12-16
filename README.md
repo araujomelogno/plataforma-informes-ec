@@ -226,7 +226,7 @@ navegador del cliente; **cualquier otro formato se ofrece para descarga**.
 |---------|-----------------|
 | PDF | Renderizado con PDF.js (páginas en canvas) |
 | Word `.docx` | Renderizado con docx-preview |
-| PowerPoint `.pptx` | Renderizado con PPTXjs v1.21.1, incluido en el repo (`vendor/pptxjs/`, licencia MIT en `vendor/pptxjs-LICENSE.txt`). La fidelidad puede variar en diapositivas complejas |
+| PowerPoint `.pptx` | Renderizado con PPTXjs v1.21.1, incluido en el repo (`vendor/pptxjs/`, licencia MIT en `vendor/pptxjs-LICENSE.txt`), con los parches de `vendor/pptxjs/PATCHES.md`. No usa las fuentes del archivo y algunas formas salen con defectos: para presentaciones de resultados conviene subir el **PDF**. Si PPTXjs no puede leer un archivo, el visor muestra un mensaje (con la descarga, si está permitida) en vez de quedar en "Loading…" |
 | HTML | En un `<iframe>` con sandbox |
 | **Video** (`.mp4`, `.webm`, `.mov`, …) | Reproductor `<video>` nativo, inline. Aplican las protecciones (marca de agua, bloqueo de descarga/clic derecho) |
 | `.doc` / `.ppt` (formatos viejos) | No se pueden previsualizar → se ofrece descarga. Convertí a `.docx`/`.pptx` o PDF |
@@ -234,10 +234,12 @@ navegador del cliente; **cualquier otro formato se ofrece para descarga**.
 
 Las librerías de render se cargan desde CDN bajo demanda (solo cuando se abre un documento de ese tipo). El video no usa librerías ni CORS.
 
-> ℹ️ La descarga de los archivos sin visor usa el mismo mecanismo (fetch + blob) que el botón
-> **⬇ Descargar** de la tabla de informes, por lo que **requiere el CORS del bucket configurado**
-> (ver más abajo). Si el fetch falla por CORS, el portal abre la URL del archivo directamente
-> como último recurso. El bloqueo de descarga por usuario/informe también aplica a estos archivos.
+> ℹ️ Cada apertura o descarga usa una **URL firmada de vida corta** (5 minutos; 60 para video)
+> que emite la Cloud Function `urlTemporal` después de verificar el acceso en el servidor. El
+> portal ya no usa la URL de descarga de Firebase (con token permanente). Ver
+> [`docs/DESPLIEGUE_enlaces_sin_token.md`](docs/DESPLIEGUE_enlaces_sin_token.md). PDF, Word,
+> PowerPoint y los encriptados se leen con `fetch`, así que **requieren el CORS del bucket**
+> (ver más abajo). El bloqueo de descarga por usuario/informe se respeta también en el servidor.
 
 > ⚠️ **Video y plan gratuito (Spark):** los videos son pesados y el plan gratuito tiene topes ajustados — **1 GB/día de descarga** y **5 GB de almacenamiento** total. Con videos se llega rápido a esos límites; para uso intensivo conviene el plan **Blaze** (pago por uso). El formato más compatible es **MP4 (H.264)**.
 
@@ -249,10 +251,10 @@ En **Panel Admin → Permisos**, dentro de cada informe asignado a un usuario, s
 
 - 💧 **Marca de agua** — estampa el email del usuario + fecha/hora sobre el documento.
 - 🖨️ **Bloquear impresión** — desactiva Ctrl/Cmd+P y la impresión sale en blanco.
-- ⬇️ **Bloquear descarga** — oculta el botón de abrir/descargar.
+- ⬇️ **Bloquear descarga** — oculta el botón de descarga, y la Cloud Function `urlTemporal` no firma una descarga.
 - 🖱️ **Bloquear clic derecho / selección**.
 
-Cada asignación nueva (de un informe o de una carpeta) arranca con **marca de agua** y **descarga bloqueada** (`DEFAULT_OPTS` en `index.html`). Para dejar con la descarga bloqueada las asignaciones que ya existían, ver `scripts/bloquear_descargas.py`.
+Cada asignación nueva (de un informe o de una carpeta) arranca con **marca de agua** y la **descarga habilitada** (`DEFAULT_OPTS` en `index.html`). Las asignaciones que ya existían conservan lo que tienen guardado; `scripts/fijar_opciones_descarga.py` les escribe `noDownload: true` a las que no tienen la clave, antes de desplegar el portal (ver [`docs/DESPLIEGUE_enlaces_sin_token.md`](docs/DESPLIEGUE_enlaces_sin_token.md)). Quien ve un informe HTML puede guardarlo desde el navegador aunque la descarga esté bloqueada.
 
 > ⚠️ **Importante:** estas protecciones son **disuasivas**, no infalibles. En una web **no se puede impedir una captura de pantalla** (ni una foto con el celular), y un usuario técnico puede sortear los bloqueos. La protección más efectiva es la **marca de agua**, que deja rastro de quién visualizó el documento.
 
@@ -590,8 +592,10 @@ El repositorio incluye un script listo: [`scripts/update_report.py`](scripts/upd
 ### Cómo funciona
 1. Se autentica como un **usuario admin** (email/contraseña) y obtiene un token.
 2. Sube el archivo nuevo a la **misma ruta de Storage** del informe → lo sobrescribe.
-3. Actualiza el tamaño en la metadata y, si el informe tiene un **enlace público**,
-   refresca su URL (al sobrescribir, el token de descarga cambia).
+3. Actualiza el tamaño en la metadata. El **enlace público** del informe (si tiene) no
+   se toca: apunta al informe, no a una URL de descarga, y sigue funcionando solo. El
+   token de descarga que Firebase crea al subir lo borra el trigger `quitarTokenAlSubir`
+   (ver [`docs/DESPLIEGUE_enlaces_sin_token.md`](docs/DESPLIEGUE_enlaces_sin_token.md)).
 
 Como el ID del informe y su ruta no cambian, **los accesos por usuario y los
 permisos existentes se mantienen**.

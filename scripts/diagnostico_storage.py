@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Diagnóstico de `storage/unauthorized`: qué informes un cliente tiene en su
-acceso efectivo pero Storage no le deja leer, y por qué.
+"""Diagnóstico de los archivos de Storage del portal.
 
-La regla de Storage deja leer un archivo de reports/ a un cliente si
-`metadata.reportId` del objeto está en accesoEfectivo/{uid}.reportIds. Este
-script revisa, para cada informe que figura en algún accesoEfectivo:
+1. **Tokens de descarga** («Enlaces de descarga sin token»): cuántos objetos de
+   reports/ y clientDocs/ tienen un token de descarga de Firebase (la clave
+   `downloadTokens` de la metadata). Tiene que dar siempre 0: los borran los
+   triggers quitarTokenAlSubir/quitarTokenAlCambiar y la migración
+   scripts/revocar_tokens.py. Si da más de 0, algo creó tokens nuevos (un
+   pipeline, la consola) y los triggers no los borraron.
+
+2. **Archivos de informes asignados.** Desde las URLs firmadas, el acceso lo
+   verifica la Cloud Function urlTemporal y la etiqueta `metadata.reportId` ya
+   no decide nada (antes, sin ella, Storage negaba la lectura con
+   `storage/unauthorized`). Igual se revisa, para cada informe que figura en
+   algún accesoEfectivo:
   · que el archivo exista,
   · que esté directo bajo reports/ (la regla es match /reports/{fileName}:
     no cubre subcarpetas),
@@ -22,6 +30,16 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import update_report as ur                     # noqa: E402
 from recalcular_accesos import _lista, listar  # noqa: E402
+
+
+def con_token(rutas, idtoken):
+    """Las rutas (de `rutas`) cuyos objetos tienen token de descarga."""
+    out = []
+    for ruta in rutas:
+        meta = ur.get_metadata(ruta, idtoken) if ruta else None
+        if meta and meta.get("downloadTokens"):
+            out.append(ruta)
+    return out
 
 
 def main():
@@ -59,7 +77,7 @@ def main():
         if not path:
             motivo = "el doc no tiene storagePath"
         elif path.count("/") != 1 or not path.startswith("reports/"):
-            motivo = "la ruta no está directo bajo reports/ (la regla no la cubre)"
+            motivo = "la ruta no está directo bajo reports/ (las reglas de Storage no la cubren)"
         else:
             meta = ur.get_metadata(path, idtoken)
             if meta is None:
@@ -68,7 +86,7 @@ def main():
                 actualizado = meta.get("updated")
                 tag = (meta.get("metadata") or {}).get("reportId")
                 if not tag:
-                    motivo = "SIN etiqueta reportId (¿reescrito por un script/pipeline viejo?)"
+                    motivo = "SIN etiqueta reportId (no afecta el acceso; ¿reescrito por un pipeline viejo?)"
                 elif tag != rid:
                     motivo = f"etiqueta de OTRO informe (reportId={tag})"
         if len(por_ruta.get(path, [])) > 1:
@@ -79,11 +97,26 @@ def main():
 
     print(f"{len(reports)} informes · {len(efectivos)} accesos efectivos · "
           f"{len(quien)} informes asignados a alguien.\n")
+
+    docs_cliente = listar("clientDocs", idtoken)
+    rutas = sorted({r["storagePath"] for r in reports.values() if r["storagePath"]}
+                   | {((d.get("storagePath") or {}).get("stringValue") or "") for d in docs_cliente.values()} - {""})
+    tokens = con_token(rutas, idtoken)
+    print(f"Tiene token: {len(tokens)} de {len(rutas)} archivos (reports/ y clientDocs/).")
+    if tokens:
+        print("❌ Tienen que ser 0. Corré scripts/revocar_tokens.py y revisá que los triggers "
+              "quitarToken* estén desplegados:")
+        for ruta in tokens[:30]:
+            print(f"   • {ruta}")
+        if len(tokens) > 30:
+            print(f"   … y {len(tokens) - 30} más")
+    else:
+        print("✅ Ningún archivo tiene token de descarga.")
+    print()
     if not problemas:
-        print("✅ Todo informe asignado tiene su archivo bien etiquetado.\n"
-              "   Si un usuario igual ve storage/unauthorized, pasame su email y el informe.")
+        print("✅ Todo informe asignado tiene su archivo, bien etiquetado.")
         return
-    print(f"❌ {len(problemas)} informes que algún cliente NO puede abrir:\n")
+    print(f"⚠ {len(problemas)} informes asignados con problemas en su archivo:\n")
     for rid, nombre, motivo, uids, act in problemas:
         print(f"• {nombre}  [{rid}]")
         print(f"    motivo: {motivo}")

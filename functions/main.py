@@ -30,15 +30,25 @@ Funciones:
   espera (Configuración → Correos).
 - `despacharAvisos` (programada, cada minuto) — manda los avisos de respaldo
   cuando vence la ventana.
+- `urlTemporal` (callable, con login) — URL firmada de vida corta (5 min; 60
+  para video) de un informe o un documento de cliente, después de verificar el
+  acceso en el servidor (`portal/archivos.py`).
+- `abrirEnlacePublico` (callable, público) — lo mismo para un enlace público
+  activo; suma su contador.
+- `quitarTokenAlSubir` / `quitarTokenAlCambiar` (triggers de Storage) — borran
+  el token de descarga de Firebase de `reports/` y `clientDocs/`.
+- `revocarTokens` (callable, solo admin) — migración: borra los tokens de todos
+  los objetos y el campo `url` de los enlaces públicos.
 
-Ver `docs/DESPLIEGUE_alta_usuarios_correo.md`.
+Ver `docs/DESPLIEGUE_alta_usuarios_correo.md` y
+`docs/DESPLIEGUE_enlaces_sin_token.md`.
 """
 
 import firebase_admin
 from firebase_admin import auth, firestore
-from firebase_functions import firestore_fn, https_fn, options, scheduler_fn
+from firebase_functions import firestore_fn, https_fn, options, scheduler_fn, storage_fn
 
-from portal import accesos, avisos, config, correo, permisos
+from portal import accesos, archivos, avisos, config, correo, permisos
 
 options.set_global_options(
     region=config.REGION,
@@ -80,7 +90,7 @@ def _error(error):
     }
     return https_fn.HttpsError(
         codigos.get(error.codigo, https_fn.FunctionsErrorCode.INTERNAL),
-        error.mensaje)
+        error.mensaje, getattr(error, "detalles", None))
 
 
 def _datos(req):
@@ -240,3 +250,71 @@ def reconciliarAccesos(event: scheduler_fn.ScheduledEvent) -> None:  # noqa: N80
                           timeout_sec=300, max_instances=1)
 def despacharAvisos(event: scheduler_fn.ScheduledEvent) -> None:  # noqa: N802
     avisos.despachar(_db(), _mailer())
+
+
+# ── Archivos: URLs firmadas y tokens de descarga ─────────────────────
+
+_firmador = None
+
+
+def _firmador_():
+    # Uno por instancia: reutiliza las credenciales entre pedidos.
+    global _firmador
+    if _firmador is None:
+        _firmador = archivos.Firmador()
+    return _firmador
+
+
+def _bucket():
+    from firebase_admin import storage
+    return storage.bucket()
+
+
+@https_fn.on_call(timeout_sec=30)
+def urlTemporal(req: https_fn.CallableRequest) -> dict:  # noqa: N802
+    """El portal la llama en cada apertura o descarga de un informe o de un
+    documento de cliente."""
+    try:
+        return archivos.url_temporal(_db(), _firmador_(), req.auth, _datos(req))
+    except accesos.ErrorPortal as error:
+        raise _error(error)
+
+
+@https_fn.on_call(timeout_sec=30)
+def abrirEnlacePublico(req: https_fn.CallableRequest) -> dict:  # noqa: N802
+    # Pública a propósito: el visitante de un enlace público no tiene sesión.
+    # El token del enlace (128 bits al azar) es lo que autoriza.
+    try:
+        return archivos.abrir_enlace_publico(_db(), _firmador_(), _datos(req))
+    except accesos.ErrorPortal as error:
+        raise _error(error)
+
+
+@https_fn.on_call(timeout_sec=540)
+def revocarTokens(req: https_fn.CallableRequest) -> dict:  # noqa: N802
+    """Migración única (scripts/revocar_tokens.py): `{simular: true}` solo
+    cuenta."""
+    db = _db()
+    try:
+        accesos.exigir_admin(db, req.auth)
+        return archivos.revocar_tokens(db, _bucket(), simular=_datos(req).get("simular") is True)
+    except accesos.ErrorPortal as error:
+        raise _error(error)
+
+
+@storage_fn.on_object_finalized(timeout_sec=60)
+def quitarTokenAlSubir(event: storage_fn.CloudEvent) -> None:  # noqa: N802
+    # Cubre los tokens nuevos de cualquier origen: el SDK del portal, la REST
+    # API de update_report.py o la consola.
+    datos = event.data
+    if archivos.quitar_token(_bucket(), datos.name, datos.metadata):
+        print(f"[archivos] token borrado al subir: {datos.name}")
+
+
+@storage_fn.on_object_metadata_updated(timeout_sec=60)
+def quitarTokenAlCambiar(event: storage_fn.CloudEvent) -> None:  # noqa: N802
+    # Un getDownloadURL() (o la consola) puede crear un token sobre un objeto
+    # existente. Sin token no escribe nada: su propio cambio no hace un bucle.
+    datos = event.data
+    if archivos.quitar_token(_bucket(), datos.name, datos.metadata):
+        print(f"[archivos] token borrado al cambiar la metadata: {datos.name}")
