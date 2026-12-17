@@ -302,7 +302,7 @@ def revocarTokens(req: https_fn.CallableRequest) -> dict:  # noqa: N802
         raise _error(error)
 
 
-@storage_fn.on_object_finalized(timeout_sec=60)
+@storage_fn.on_object_finalized(region="us-east1", timeout_sec=60)
 def quitarTokenAlSubir(event: storage_fn.CloudEvent) -> None:  # noqa: N802
     # Cubre los tokens nuevos de cualquier origen: el SDK del portal, la REST
     # API de update_report.py o la consola.
@@ -311,7 +311,7 @@ def quitarTokenAlSubir(event: storage_fn.CloudEvent) -> None:  # noqa: N802
         print(f"[archivos] token borrado al subir: {datos.name}")
 
 
-@storage_fn.on_object_metadata_updated(timeout_sec=60)
+@storage_fn.on_object_metadata_updated(region="us-east1", timeout_sec=60)
 def quitarTokenAlCambiar(event: storage_fn.CloudEvent) -> None:  # noqa: N802
     # Un getDownloadURL() (o la consola) puede crear un token sobre un objeto
     # existente. Sin token no escribe nada: su propio cambio no hace un bucle.
