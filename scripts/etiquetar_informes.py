@@ -6,6 +6,10 @@ metadata personalizada `reportId` figura en userAccess/{uid}.reportIds. El porta
 ya etiqueta lo que sube o reescribe; este script etiqueta los archivos que se
 subieron antes (migración única, ver docs/DESPLIEGUE_cierre_acceso_y_encriptacion.md).
 
+Desde «Enlaces de descarga sin token» los clientes abren los informes por URLs
+firmadas de la Cloud Function urlTemporal, que verifica el acceso en Firestore:
+la etiqueta ya no decide el acceso, pero se sigue usando para diagnóstico.
+
 Recorre la colección `reports` y, para cada doc, hace PATCH de la metadata del
 objeto `storagePath` con {"metadata": {"reportId": <id>}}. Es idempotente: si el
 objeto ya tiene la etiqueta correcta no lo toca. Al final informa:

@@ -31,6 +31,7 @@ before(async () => {
     await db.doc('users/admin').set({ email: 'admin@x.uy', role: 'admin' });
     await db.doc('users/cli').set({ email: 'cli@x.uy', role: 'user' });
     await db.doc('users/nada').set({ email: 'nada@x.uy', role: 'user' });
+    await db.doc('users/otro').set({ email: 'otro@x.uy', role: 'user' });
     await db.doc('userAccess/cli').set({ reportIds: ['X', 'Z', 'Q'], folderIds: ['fA'] });
     await db.doc('accesoEfectivo/cli').set({ reportIds: ['F', 'X', 'Z'], via: { F: 'fA', X: null, Z: null } });
     await db.doc('accesoEfectivo/otro').set({ reportIds: ['Y'] });
@@ -38,7 +39,7 @@ before(async () => {
     for (const id of ['X', 'Y', 'Z', 'F', 'Q']) {
       await db.doc(`reports/${id}`).set({ name: `${id}.html`, storagePath: `reports/${id}.html` });
     }
-    await db.doc('publicLinks/tok1').set({ reportId: 'X', name: 'X.html', url: 'https://ejemplo', enabled: true, hitCount: 0 });
+    await db.doc('publicLinks/tok1').set({ reportId: 'X', name: 'X.html', enabled: true, hitCount: 0 });
     const st = ctx.storage();
     await st.ref('reports/X.html').put(BYTES, { contentType: 'text/html', customMetadata: { reportId: 'X' } });
     await st.ref('reports/Y.html').put(BYTES, { contentType: 'text/html', customMetadata: { reportId: 'Y' } });
@@ -52,44 +53,25 @@ after(async () => { if (env) await env.cleanup(); });
 
 const como = (uid) => uid ? env.authenticatedContext(uid) : env.unauthenticatedContext();
 
-// ── Storage (A4) ──
-test('Storage: el cliente lee el informe asignado (X)', async () => {
-  const ref = como('cli').storage().ref('reports/X.html');
-  await assertSucceeds(ref.getMetadata());
-  await assertSucceeds(ref.getDownloadURL());
+// ── Storage (D5 de «Enlaces de descarga sin token») ──
+// Los clientes ya no leen Storage: abren por URLs firmadas de la Cloud Function
+// urlTemporal. Así no pueden fabricarse un token permanente con getDownloadURL().
+test('Storage: el cliente NO lee directamente ni su informe asignado (getDownloadURL, getMetadata)', async () => {
+  const st = como('cli').storage();
+  for (const p of ['X', 'F', 'Q', 'Z']) {
+    await assertFails(st.ref(`reports/${p}.html`).getDownloadURL());
+    await assertFails(st.ref(`reports/${p}.html`).getMetadata());
+  }
 });
 
-test('Storage: el cliente NO lee un informe no asignado (Y)', async () => {
-  const ref = como('cli').storage().ref('reports/Y.html');
-  await assertFails(ref.getMetadata());
-  await assertFails(ref.getDownloadURL());
-});
-
-test('Storage: el cliente lee un informe que le llega por carpeta (solo en accesoEfectivo)', async () => {
-  await assertSucceeds(como('cli').storage().ref('reports/F.html').getDownloadURL());
-});
-
-test('Storage: el cliente NO lee un informe que está solo en userAccess (la regla no lee 3 documentos)', async () => {
-  await assertFails(como('cli').storage().ref('reports/Q.html').getDownloadURL());
-});
-
-test('Storage: el cliente NO lee un archivo asignado pero sin etiqueta (Z)', async () => {
-  await assertFails(como('cli').storage().ref('reports/Z.html').getDownloadURL());
-});
-
-test('Storage: un usuario sin accesoEfectivo no lee nada', async () => {
-  const st = como('nada').storage();
-  await assertFails(st.ref('reports/X.html').getDownloadURL());
-  await assertFails(st.ref('reports/Y.html').getDownloadURL());
-});
-
-test('Storage: sin login no se lee nada', async () => {
+test('Storage: un usuario sin acceso y un visitante sin login no leen nada', async () => {
+  await assertFails(como('nada').storage().ref('reports/Y.html').getDownloadURL());
   await assertFails(como(null).storage().ref('reports/X.html').getDownloadURL());
 });
 
 test('Storage: el admin lee todo, también lo que no tiene etiqueta', async () => {
   const st = como('admin').storage();
-  for (const p of ['X', 'Y', 'Z']) await assertSucceeds(st.ref(`reports/${p}.html`).getDownloadURL());
+  for (const p of ['X', 'Y', 'Z']) await assertSucceeds(st.ref(`reports/${p}.html`).getMetadata());
 });
 
 test('Storage: el admin sube, reescribe y borra; el cliente no escribe', async () => {
@@ -99,6 +81,16 @@ test('Storage: el admin sube, reescribe y borra; el cliente no escribe', async (
   await assertSucceeds(st.ref('reports/N.html').delete());
   await assertFails(como('cli').storage().ref('reports/X.html').put(BYTES, { customMetadata: { reportId: 'X' } }));
   await assertFails(como('cli').storage().ref('reports/X.html').delete());
+});
+
+test('Storage: el cliente sube y borra sus documentos (clientDocs) pero no los lee directo; el admin sí', async () => {
+  const st = como('cli').storage();
+  await assertSucceeds(st.ref('clientDocs/cli/1_doc.pdf').put(BYTES, { contentType: 'application/pdf' }));
+  await assertFails(st.ref('clientDocs/cli/1_doc.pdf').getDownloadURL());
+  await assertSucceeds(como('admin').storage().ref('clientDocs/cli/1_doc.pdf').getMetadata());
+  await assertFails(st.ref('clientDocs/otro/1_doc.pdf').put(BYTES, { contentType: 'application/pdf' }));
+  await assertFails(como('otro').storage().ref('clientDocs/cli/1_doc.pdf').delete());
+  await assertSucceeds(st.ref('clientDocs/cli/1_doc.pdf').delete());
 });
 
 // ── Firestore: reports (A5) ──
@@ -155,9 +147,12 @@ test('Firestore: un cliente no lee ni lista folders; el admin sí', async () => 
   await assertFails(como('cli').firestore().doc('folders/fA').set({ name: 'x' }));
 });
 
-// ── Firestore: publicLinks (A6) ──
-test('Firestore: cualquiera sin login obtiene un enlace público por su token', async () => {
-  await assertSucceeds(como(null).firestore().doc('publicLinks/tok1').get());
+// ── Firestore: publicLinks (D3) ──
+// El visitante pasa por la Cloud Function abrirEnlacePublico: nadie salvo el
+// admin lee ni escribe la colección.
+test('Firestore: sin login (ni un cliente) se puede obtener un enlace público por su token', async () => {
+  await assertFails(como(null).firestore().doc('publicLinks/tok1').get());
+  await assertFails(como('cli').firestore().doc('publicLinks/tok1').get());
 });
 
 test('Firestore: nadie salvo el admin lista publicLinks', async () => {
@@ -166,9 +161,11 @@ test('Firestore: nadie salvo el admin lista publicLinks', async () => {
   await assertSucceeds(como('admin').firestore().collection('publicLinks').get());
 });
 
-test('Firestore: el visitante solo suma 1 al contador del enlace', async () => {
+test('Firestore: el visitante ya no suma el contador; el admin crea, edita y borra enlaces', async () => {
   const FieldValue = (await import('firebase/compat/app')).default.firestore.FieldValue;
-  const db = como(null).firestore();
-  await assertSucceeds(db.doc('publicLinks/tok1').update({ hitCount: FieldValue.increment(1), lastAccessAt: FieldValue.serverTimestamp() }));
-  await assertFails(db.doc('publicLinks/tok1').update({ url: 'https://otra' }));
+  await assertFails(como(null).firestore().doc('publicLinks/tok1').update({ hitCount: FieldValue.increment(1) }));
+  const db = como('admin').firestore();
+  await assertSucceeds(db.doc('publicLinks/tok2').set({ reportId: 'Y', name: 'Y.html', enabled: true, hitCount: 0 }));
+  await assertSucceeds(db.doc('publicLinks/tok2').update({ enabled: false }));
+  await assertSucceeds(db.doc('publicLinks/tok2').delete());
 });

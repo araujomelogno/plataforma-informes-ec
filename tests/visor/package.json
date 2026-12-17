@@ -1,0 +1,13 @@
+{
+  "name": "tests-visor",
+  "private": true,
+  "description": "Pruebas del visor de PowerPoint (PPTXjs + captura de errores de renderPptx) y del portal sin URLs con token. Solo desarrollo; no se despliega. Usa el Playwright instalado en la máquina o en la CI (npm i -g playwright && npx playwright install chromium).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jquery": "3.7.1",
+    "jszip-utils": "0.1.0"
+  }
+}
